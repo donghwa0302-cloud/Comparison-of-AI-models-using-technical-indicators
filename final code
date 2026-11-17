@@ -1,0 +1,634 @@
+!pip install -q finance-datareader
+
+!apt-get -qq -y install fonts-nanum > /dev/null 2>&1
+!rm -rf ~/.cache/matplotlib
+
+print("패키지 설치 및 폰트 세팅 준비 완료")
+
+import os
+import random
+import warnings
+warnings.filterwarnings('ignore')
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+import seaborn as sns
+from scipy import stats
+
+# 코랩 한글 폰트 설정 
+font_path = '/usr/share/fonts/truetype/nanum/NanumGothic.ttf'
+if os.path.exists(font_path):
+    fm.fontManager.addfont(font_path)
+    plt.rcParams['font.family'] = 'NanumGothic'
+else:
+    plt.rcParams['font.family'] = 'sans-serif'
+plt.rcParams['axes.unicode_minus'] = False
+
+import tensorflow as tf
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error
+import xgboost as xgb
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
+from tensorflow.keras.callbacks import EarlyStopping
+import FinanceDataReader as fdr
+
+# ============================================================
+# 난수 시드 및 GPU 연산 완전 고정
+# ============================================================
+def set_deterministic(seed=42):
+    os.environ['PYTHONHASHSEED'] = str(seed)
+    os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+    tf.get_logger().setLevel('ERROR')
+    os.environ['TF_DETERMINISTIC_OPS'] = '1'
+    os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
+    try:
+        tf.config.experimental.enable_op_determinism()
+    except AttributeError:
+        pass
+
+set_deterministic(42)
+
+# ============================================================
+# KRX 마스터 종목명 로딩
+# ============================================================
+print("KRX 상장 종목 마스터 데이터 로딩 중")
+krx_listing = fdr.StockListing('KRX')
+stock_name_dict = dict(zip(krx_listing['Code'], krx_listing['Name']))
+
+# 52개 대상 종목 리스트
+RAW_TICKERS = [
+    '069500.KS', '229200.KQ', '005930.KS', '000660.KS', '402340.KS', '009150.KS', '018260.KS', '034730.KS', '011070.KS', '066570.KS',
+    '003550.KS', '096770.KS', '373220.KS', '006400.KS', '329180.KS', '010140.KS', '012450.KS', '034020.KS', '267260.KS', '010130.KS',
+    '011200.KS', '042660.KS', '005380.KS', '000270.KS', '012330.KS', '011210.KS', '161390.KS', '204320.KS', '018880.KS', '000240.KS',
+    '105560.KS', '055550.KS', '086790.KS', '138040.KS', '032830.KS', '024110.KS', '316140.KS', '071050.KS', '006800.KS', '016360.KS',
+    '323410.KS', '051910.KS', '005490.KS', '015760.KS', '004020.KS', '010950.KS', '011170.KS', '103140.KS', '207940.KS', '068270.KS',
+    '302440.KS', '326030.KS'
+]
+TICKERS = [t.split('.')[0] for t in RAW_TICKERS]
+
+latest_date = '2026-11-12'
+fetch_end = (pd.to_datetime(latest_date) + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+
+# ============================================================
+# 20개 기술적 지표 생성 함수 (추세 10개 + 모멘텀 10개)
+# ============================================================
+def calculate_20_features(data):
+    df_feat = data.copy()
+    h = df_feat['High']
+    l = df_feat['Low']
+    c = df_feat['Close']
+    v = df_feat['Volume'].replace(0, np.nan)
+   
+    # 1. ADX_14
+    tr1 = h - l
+    tr2 = (h - c.shift(1)).abs()
+    tr3 = (l - c.shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/14, adjust=False).mean()
+    up_move = h - h.shift(1)
+    down_move = l.shift(1) - l
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+    plus_di = 100 * (pd.Series(plus_dm, index=df_feat.index).ewm(alpha=1/14, adjust=False).mean() / (atr + 1e-8))
+    minus_di = 100 * (pd.Series(minus_dm, index=df_feat.index).ewm(alpha=1/14, adjust=False).mean() / (atr + 1e-8))
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-8)
+    df_feat['ADX_14'] = dx.ewm(alpha=1/14, adjust=False).mean()
+   
+    # 2. Aroon_Osc
+    aroon_up = h.rolling(25 + 1).apply(lambda x: float(np.argmax(x)) / 25 * 100, raw=True)
+    aroon_down = l.rolling(25 + 1).apply(lambda x: float(np.argmin(x)) / 25 * 100, raw=True)
+    df_feat['Aroon_Osc'] = aroon_up - aroon_down
+   
+    # 3. MACD
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    df_feat['MACD'] = (ema12 - ema26) / (c + 1e-8) * 100
+   
+    # 4. Price_vs_SMA50
+    sma50 = c.rolling(50).mean()
+    df_feat['Price_vs_SMA50'] = (c - sma50) / (sma50 + 1e-8) * 100
+    df_feat['SMA_50'] = sma50
+   
+    # 5. LinReg_Slope_20
+    x_idx = np.arange(20)
+    x_mean = x_idx.mean()
+    x_var = ((x_idx - x_mean) ** 2).sum()
+    def calc_slope(arr):
+        return (((np.arange(len(arr)) - x_mean) * (arr - arr.mean())).sum()) / x_var
+    df_feat['LinReg_Slope_20'] = (c.rolling(20).apply(calc_slope, raw=True) / (c + 1e-8)) * 100
+   
+    # 6. TRIX_15
+    ema_t1 = c.ewm(span=15, adjust=False).mean()
+    ema_t2 = ema_t1.ewm(span=15, adjust=False).mean()
+    ema_t3 = ema_t2.ewm(span=15, adjust=False).mean()
+    df_feat['TRIX_15'] = ema_t3.pct_change() * 100
+   
+    # 7. Vortex
+    vm_plus = (h - l.shift(1)).abs()
+    vm_minus = (l - h.shift(1)).abs()
+    vi_plus = vm_plus.rolling(14).sum() / (tr.rolling(14).sum() + 1e-8)
+    vi_minus = vm_minus.rolling(14).sum() / (tr.rolling(14).sum() + 1e-8)
+    df_feat['Vortex'] = vi_plus - vi_minus
+   
+    # 8. DPO_20
+    shift_k = int(20 / 2 + 1)
+    df_feat['DPO_20'] = (c - c.shift(shift_k).rolling(20).mean()) / (c + 1e-8) * 100
+   
+    # 9. KST
+    roc10 = c.pct_change(10) * 100
+    roc15 = c.pct_change(15) * 100
+    roc20 = c.pct_change(20) * 100
+    roc30 = c.pct_change(30) * 100
+    df_feat['KST'] = (roc10.rolling(10).mean() * 1 +
+                      roc15.rolling(10).mean() * 2 +
+                      roc20.rolling(10).mean() * 3 +
+                      roc30.rolling(15).mean() * 4)
+   
+    # 10. Price_vs_EMA20
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    df_feat['Price_vs_EMA20'] = (c - ema20) / (ema20 + 1e-8) * 100
+
+    # 11. RSI_14
+    delta = c.diff()
+    gain = delta.where(delta > 0, 0.0)
+    loss = -delta.where(delta < 0, 0.0)
+    rs = gain.ewm(alpha=1/14, adjust=False).mean() / (loss.ewm(alpha=1/14, adjust=False).mean() + 1e-8)
+    df_feat['RSI_14'] = 100 - (100 / (1 + rs))
+   
+    # 12. Stoch_K
+    lowest_l = l.rolling(14).min()
+    highest_h = h.rolling(14).max()
+    df_feat['Stoch_K'] = (c - lowest_l) / (highest_h - lowest_l + 1e-8) * 100
+   
+    # 13. CCI_20
+    tp = (h + l + c) / 3
+    sma_tp = tp.rolling(20).mean()
+    mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
+    df_feat['CCI_20'] = (tp - sma_tp) / (0.015 * mad + 1e-8)
+   
+    # 14. ROC_10
+    df_feat['ROC_10'] = c.pct_change(10) * 100
+   
+    # 15. Volume_ROC_14
+    df_feat['Volume_ROC_14'] = v.pct_change(14) * 100
+   
+    # 16. MFI_14
+    raw_money_flow = tp * v
+    pos_mf = np.where(tp > tp.shift(1), raw_money_flow, 0.0)
+    neg_mf = np.where(tp < tp.shift(1), raw_money_flow, 0.0)
+    pos_mf_sum = pd.Series(pos_mf, index=df_feat.index).rolling(14).sum()
+    neg_mf_sum = pd.Series(neg_mf, index=df_feat.index).rolling(14).sum()
+    mfr = pos_mf_sum / (neg_mf_sum + 1e-8)
+    df_feat['MFI_14'] = 100 - (100 / (1 + mfr))
+   
+    # 17. Ultimate_Osc
+    bp = c - pd.concat([l, c.shift(1)], axis=1).min(axis=1)
+    tr_uo = pd.concat([h, c.shift(1)], axis=1).max(axis=1) - pd.concat([l, c.shift(1)], axis=1).min(axis=1)
+    avg7 = bp.rolling(7).sum() / (tr_uo.rolling(7).sum() + 1e-8)
+    avg14 = bp.rolling(14).sum() / (tr_uo.rolling(14).sum() + 1e-8)
+    avg28 = bp.rolling(28).sum() / (tr_uo.rolling(28).sum() + 1e-8)
+    df_feat['Ultimate_Osc'] = 100 * ((4 * avg7) + (2 * avg14) + avg28) / 7
+   
+    # 18. Awesome_Osc
+    mp = (h + l) / 2
+    df_feat['Awesome_Osc'] = (mp.rolling(5).mean() - mp.rolling(34).mean()) / (c + 1e-8) * 100
+   
+    # 19. CMO_14
+    sum_up = gain.rolling(14).sum()
+    sum_down = loss.rolling(14).sum()
+    df_feat['CMO_14'] = 100 * (sum_up - sum_down) / (sum_up + sum_down + 1e-8)
+   
+    # 20. TSI_25
+    diff_c = c.diff()
+    pc_smooth1 = diff_c.ewm(span=25, adjust=False).mean()
+    pc_smooth2 = pc_smooth1.ewm(span=13, adjust=False).mean()
+    abs_smooth1 = diff_c.abs().ewm(span=25, adjust=False).mean()
+    abs_smooth2 = abs_smooth1.ewm(span=13, adjust=False).mean()
+    df_feat['TSI_25'] = 100 * pc_smooth2 / (abs_smooth2 + 1e-8)
+   
+    return df_feat
+
+feature_cols = [
+    'ADX_14', 'Aroon_Osc', 'MACD', 'Price_vs_SMA50', 'LinReg_Slope_20',
+    'TRIX_15', 'Vortex', 'DPO_20', 'KST', 'Price_vs_EMA20',
+    'RSI_14', 'Stoch_K', 'CCI_20', 'ROC_10', 'Volume_ROC_14',
+    'MFI_14', 'Ultimate_Osc', 'Awesome_Osc', 'CMO_14', 'TSI_25'
+]
+
+# ============================================================
+#  추세 10개 + 강세 10개 리스트 따로 정리
+# ============================================================
+TREND_FEATURES = [
+    'ADX_14', 'Aroon_Osc', 'MACD', 'Price_vs_SMA50', 'LinReg_Slope_20',
+    'TRIX_15', 'Vortex', 'DPO_20', 'KST', 'Price_vs_EMA20'
+]
+MOMENTUM_FEATURES = [
+    'RSI_14', 'Stoch_K', 'CCI_20', 'ROC_10', 'Volume_ROC_14',
+    'MFI_14', 'Ultimate_Osc', 'Awesome_Osc', 'CMO_14', 'TSI_25'
+]
+
+def run_strategy_backtest(prices, sma_50, preds, window=60):
+    portfolio = [100.0]
+    bh_portfolio = [100.0]
+    for i in range(1, len(prices)):
+        curr_price = prices[i]
+        prev_price = prices[i - 1]
+        curr_sma = sma_50[i]
+        prev_sma = sma_50[i - 1]
+       
+        market_return = (curr_price - prev_price) / prev_price
+        bh_portfolio.append(bh_portfolio[-1] * (1 + market_return))
+       
+        is_bull_market = (prev_price > prev_sma)
+        threshold_pct = 40 if is_bull_market else 75
+       
+        start_idx = max(0, i - window)
+        past_preds = preds[start_idx:i]
+        if len(past_preds) < 5:
+            dynamic_threshold = preds[0]
+        else:
+            dynamic_threshold = np.percentile(past_preds, threshold_pct)
+           
+        if preds[i - 1] >= dynamic_threshold:
+            portfolio.append(portfolio[-1] * (1 + market_return))
+        else:
+            portfolio.append(portfolio[-1])
+    return np.array(portfolio), np.array(bh_portfolio)
+
+def calculate_metrics(portfolio_values):
+    returns = pd.Series(portfolio_values).pct_change().dropna()
+    cum_return = (portfolio_values[-1] - portfolio_values[0]) / portfolio_values[0] * 100
+    peak = pd.Series(portfolio_values).cummax()
+    drawdown = (portfolio_values - peak) / peak
+    mdd = drawdown.min() * 100
+    sharpe = (returns.mean() / (returns.std() + 1e-8)) * np.sqrt(252)
+    return cum_return, mdd, sharpe
+
+# ============================================================
+# 메인 루프: EDA + TimeSeriesSplit 5-Fold Validation + 2026 백테스트
+# ============================================================
+all_results = []
+TIME_STEP = 60
+N_SPLITS = 5
+
+#각 모델 피처 
+xgb_feature_importances = []
+lstm_feature_importances = []
+
+print(f"\n 총 {len(TICKERS)}개 종목 [종합 EDA + 5-Fold Validation 앙상블] 파이프라인 시작!\n" + "="*85)
+
+for idx, ticker in enumerate(TICKERS, 1):
+    stock_name = stock_name_dict.get(ticker, ticker)
+    print(f"\n▶ [{idx}/{len(TICKERS)}] {stock_name} ({ticker}) 분석 시작...")
+   
+    try:
+        # 1. 2018~2025 학습 데이터 수집
+        df = fdr.DataReader(ticker, '2018-01-01', '2025-12-31')
+        if len(df) < 300:
+            print(f"데이터 부족으로 건너뜁니다. (데이터 수: {len(df)})")
+            continue
+           
+        df = calculate_20_features(df)
+        df['Target_Return'] = np.log(df['Close'].shift(-1) / df['Close']) * 100
+        df = df.replace([np.inf, -np.inf], np.nan).dropna()
+       
+        if len(df) <= TIME_STEP + (N_SPLITS * 25):
+            print(f"교차검증을 위한 유효 샘플 부족으로 건너뜁니다.")
+            continue
+           
+        X_train_df = df[feature_cols]
+        y_train_df = df['Target_Return']
+
+        # -------------------------------------------------------------
+        # 4분할 종합 EDA 대시보드 및 통계 요약
+        # -------------------------------------------------------------
+        fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+        fig.suptitle(f"[{stock_name} ({ticker})] 퀀트 피처 & 타겟 종합 EDA 대시보드", fontsize=15, fontweight='bold', y=0.98)
+       
+        # [EDA 1] 타겟 분포 및 팻테일
+        returns = df['Target_Return']
+        mu, std = returns.mean(), returns.std()
+        kurt = returns.kurtosis()
+        skew = returns.skew()
+        sns.histplot(returns, bins=50, kde=True, stat="density", color="royalblue", alpha=0.5, ax=axes[0, 0], label="실제 수익률")
+        x_axis = np.linspace(returns.min(), returns.max(), 100)
+        axes[0, 0].plot(x_axis, stats.norm.pdf(x_axis, mu, std), 'r--', lw=2, label=f"정규분포(std={std:.2f}%)")
+        axes[0, 0].set_title(f"1. 타겟 로그수익률 분포 (왜도: {skew:.2f}, 첨도: {kurt:.2f})", fontsize=11, fontweight='bold')
+        axes[0, 0].axvline(0, color='gray', linestyle=':')
+        axes[0, 0].legend(fontsize=9)
+       
+        # [EDA 2] 50일선 국면별 수익률
+        df['Market_Regime'] = np.where(df['Close'] > df['SMA_50'], '상승장(50일선 위)', '하락장(50일선 아래)')
+        sns.boxplot(x='Market_Regime', y='Target_Return', data=df, palette={'상승장(50일선 위)': '#2ecc71', '하락장(50일선 아래)': '#e74c3c'}, ax=axes[0, 1], width=0.4, showfliers=False)
+        bull_mean = df[df['Close'] > df['SMA_50']]['Target_Return'].mean()
+        bear_mean = df[df['Close'] <= df['SMA_50']]['Target_Return'].mean()
+        axes[0, 1].scatter(['상승장(50일선 위)', '하락장(50일선 아래)'], [bull_mean, bear_mean], color='black', s=60, zorder=5, label='국면별 평균')
+        axes[0, 1].set_title(f"2. 국면별 익일 수익률 (상승: {bull_mean:+.2f}% | 하락: {bear_mean:+.2f}%)", fontsize=11, fontweight='bold')
+        axes[0, 1].axhline(0, color='gray', linestyle='--')
+        axes[0, 1].legend(fontsize=9)
+       
+        # [EDA 3] 20개 피처 간 상관관계 히트맵
+        corr_20 = df[feature_cols].corr()
+        mask = np.triu(np.ones_like(corr_20, dtype=bool))
+        sns.heatmap(corr_20, mask=mask, cmap='coolwarm', vmin=-1, vmax=1, ax=axes[1, 0], cbar_kws={'shrink': 0.7})
+        axes[1, 0].set_title("3. 20개 기술적 지표 간 상관관계 (Multicollinearity)", fontsize=11, fontweight='bold')
+        axes[1, 0].tick_params(axis='x', rotation=90, labelsize=7)
+        axes[1, 0].tick_params(axis='y', rotation=0, labelsize=7)
+       
+        # [EDA 4] 20일 이격도 분위별 익일 평균 수익률
+        df['Disp_Quintile'] = pd.qcut(df['Price_vs_SMA50'], q=5, labels=['Q1(저평가)', 'Q2', 'Q3', 'Q4', 'Q5(고평가)'])
+        quintile_means = df.groupby('Disp_Quintile')['Target_Return'].mean()
+        bar_colors = ['#1f77b4', '#aec7e8', '#c7c7c7', '#ffbb78', '#d62728']
+        bars = axes[1, 1].bar(quintile_means.index, quintile_means.values, color=bar_colors, edgecolor='black', alpha=0.85)
+        axes[1, 1].axhline(0, color='black', linestyle='-', linewidth=1)
+        for bar in bars:
+            y_val = bar.get_height()
+            axes[1, 1].text(bar.get_x() + bar.get_width()/2, y_val + (0.02 if y_val >= 0 else -0.05),
+                            f"{y_val:+.2f}%", ha='center', va='bottom' if y_val >= 0 else 'top', fontsize=9, fontweight='bold')
+        axes[1, 1].set_title("4. 50일 이격도(Price_vs_SMA50) 5분위별 익일 평균 수익률", fontsize=11, fontweight='bold')
+       
+        plt.tight_layout()
+        plt.subplots_adjust(top=0.93)
+        plt.show()
+
+        # 콘솔 기초 통계 요약 출력
+        print(f"   📋 [기초 통계] 거래일: {len(df):,}일 | 변동성(std): {std:.2f}% | 왜도: {skew:+.2f} | 첨도: {kurt:.2f}")
+
+        # -------------------------------------------------------------
+        #  TimeSeriesSplit 5-Fold Validation & val_loss 감시
+        # -------------------------------------------------------------
+        tscv = TimeSeriesSplit(n_splits=N_SPLITS)
+        xgb_models, lstm_models = [], []
+        scaler_xgb_list, scaler_lstm_list = [], []
+        xgb_val_rmses, lstm_val_rmses = [], []
+
+        print(f" TimeSeriesSplit {N_SPLITS}-Fold 정밀 Validation 진행 중", end="")
+
+        for fold, (train_idx, val_idx) in enumerate(tscv.split(X_train_df), 1):
+            X_tr, X_val = X_train_df.iloc[train_idx], X_train_df.iloc[val_idx]
+            y_tr, y_val = y_train_df.iloc[train_idx], y_train_df.iloc[val_idx]
+
+            # [XGBoost: 검증셋 기반 early_stopping 적용]
+            sc_xgb = StandardScaler()
+            X_tr_xgb_sc = sc_xgb.fit_transform(X_tr)
+            X_val_xgb_sc = sc_xgb.transform(X_val)
+           
+            model_xgb = xgb.XGBRegressor(
+                n_estimators=150, learning_rate=0.02, max_depth=4,
+                reg_alpha=0.2, reg_lambda=1.5, random_state=42,
+                early_stopping_rounds=15
+            )
+            # 검증 데이터(eval_set) 손실을 보고 최적 시점에 멈춤
+            model_xgb.fit(X_tr_xgb_sc, y_tr, eval_set=[(X_val_xgb_sc, y_val)], verbose=False)
+            val_xgb_pred = model_xgb.predict(X_val_xgb_sc)
+            xgb_val_rmses.append(np.sqrt(mean_squared_error(y_val, val_xgb_pred)))
+           
+            xgb_models.append(model_xgb)
+            scaler_xgb_list.append(sc_xgb)
+            xgb_feature_importances.append(model_xgb.feature_importances_)
+
+            # [LSTM: 검증셋(val_loss) 감시 기반 EarlyStopping 적용]
+            sc_lstm = StandardScaler()
+            X_tr_lstm_sc = sc_lstm.fit_transform(X_tr)
+            X_val_lstm_sc = sc_lstm.transform(X_val)
+
+            # 1) Train 시퀀스 생성
+            Xs_tr, ys_tr = [], []
+            for i in range(len(X_tr_lstm_sc) - TIME_STEP):
+                Xs_tr.append(X_tr_lstm_sc[i:(i + TIME_STEP)])
+                ys_tr.append(y_tr.iloc[i + TIME_STEP])
+               
+            if len(Xs_tr) <= 0:
+                continue
+
+            # 2) Validation 시퀀스 생성 (Train 끝부분을 연결해 검증 데이터 첫날 누락 방지)
+            comb_val_sc = np.vstack([X_tr_lstm_sc[-TIME_STEP:], X_val_lstm_sc])
+            Xs_val = [comb_val_sc[i:(i + TIME_STEP)] for i in range(len(comb_val_sc) - TIME_STEP)]
+            ys_val = y_val.values
+
+            model_lstm = Sequential([
+                Input(shape=(TIME_STEP, len(feature_cols))),
+                LSTM(64, return_sequences=False),
+                Dropout(0.3),
+                Dense(32, activation='relu'),
+                Dense(1)
+            ])
+            model_lstm.compile(optimizer='adam', loss='mean_squared_error')
+           
+            # monitor='val_loss' 
+            early_stop = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
+            model_lstm.fit(
+                np.array(Xs_tr), np.array(ys_tr),
+                validation_data=(np.array(Xs_val), ys_val), # 검증셋 전달
+                epochs=15, batch_size=64,
+                callbacks=[early_stop], verbose=0
+            )
+           
+            # 검증 RMSE 산출
+            val_lstm_pred = model_lstm(np.array(Xs_val), training=False).numpy().flatten()
+            lstm_val_rmses.append(np.sqrt(mean_squared_error(ys_val, val_lstm_pred)))
+           
+            lstm_models.append(model_lstm)
+            scaler_lstm_list.append(sc_lstm)
+            # LSTM 순열 중요도 (검증셋에서 각 피처를 섞어 에러 증가폭 측정)
+            baseline_loss = np.mean((ys_val - val_lstm_pred) ** 2)
+            lstm_imp = []
+            Xs_val_orig = np.array(Xs_val).copy()
+            for f_idx in range(len(feature_cols)):
+                Xs_val_perm = Xs_val_orig.copy()
+                np.random.shuffle(Xs_val_perm[:, :, f_idx])
+                perm_pred = model_lstm(Xs_val_perm, training=False).numpy().flatten()
+                perm_loss = np.mean((ys_val - perm_pred) ** 2)
+                lstm_imp.append(perm_loss - baseline_loss)
+            lstm_feature_importances.append(lstm_imp)
+
+        # XGB와 LSTM 검증 RMSE 모두 출력
+        print(f" 완료 (평균 검증 RMSE ➔ XGB: {np.mean(xgb_val_rmses):.3f} | LSTM: {np.mean(lstm_val_rmses):.3f})")
+
+
+        # -------------------------------------------------------------
+        # [2026 OOS 백테스트] 5-Fold 앙상블 예측 (Bagging)
+        # -------------------------------------------------------------
+        df_2026 = fdr.DataReader(ticker, '2026-01-01', fetch_end)
+        if len(df_2026) < 10:
+            print(f"2026년 데이터가 부족합니다.")
+            continue
+           
+        df_2026 = calculate_20_features(df_2026)
+        df_2026 = df_2026.replace([np.inf, -np.inf], np.nan).dropna()
+       
+        actual_prices = df_2026['Close'].values
+        actual_sma50 = df_2026['SMA_50'].values
+        dates = df_2026.index
+
+        # 5개 Fold XGBoost 예측값 평균 앙상블
+        xgb_preds_folds = []
+        for model_x, sc_x in zip(xgb_models, scaler_xgb_list):
+            X_te_xgb = sc_x.transform(df_2026[feature_cols])
+            xgb_preds_folds.append(model_x.predict(X_te_xgb))
+        final_xgb_preds = np.mean(xgb_preds_folds, axis=0)
+
+        # 5개 Fold LSTM 예측값 평균 앙상블
+        lstm_preds_folds = []
+        for model_l, sc_l in zip(lstm_models, scaler_lstm_list):
+            X_tr_last = sc_l.transform(X_train_df.iloc[-TIME_STEP:][feature_cols])
+            X_te_l = sc_l.transform(df_2026[feature_cols])
+            comb_l = np.vstack([X_tr_last, X_te_l])
+            Xs_te = [comb_l[i:(i + TIME_STEP)] for i in range(len(comb_l) - TIME_STEP)]
+            lstm_preds_folds.append(model_l(np.array(Xs_te), training=False).numpy().flatten())
+        final_lstm_preds = np.mean(lstm_preds_folds, axis=0)
+
+        # 백테스트 실행
+        xgb_port, bh_port = run_strategy_backtest(actual_prices, actual_sma50, final_xgb_preds)
+        lstm_port, _ = run_strategy_backtest(actual_prices, actual_sma50, final_lstm_preds)
+
+        bh_cum, bh_mdd, bh_sh = calculate_metrics(bh_port)
+        xgb_cum, xgb_mdd, xgb_sh = calculate_metrics(xgb_port)
+        lstm_cum, lstm_mdd, lstm_sh = calculate_metrics(lstm_port)
+
+        all_results.append({
+            'Ticker': ticker,
+            'Name': stock_name,
+            'B&H 수익률(%)': round(bh_cum, 2),
+            'B&H MDD(%)': round(bh_mdd, 2),
+            'XGB 검증RMSE': round(np.mean(xgb_val_rmses), 3),
+            'XGB 수익률(%)': round(xgb_cum, 2),
+            'XGB MDD(%)': round(xgb_mdd, 2),
+            'XGB 샤프': round(xgb_sh, 2),
+            'LSTM 검증RMSE': round(np.mean(lstm_val_rmses), 3),
+            'LSTM 수익률(%)': round(lstm_cum, 2),
+            'LSTM MDD(%)': round(lstm_mdd, 2),
+            'LSTM 샤프': round(lstm_sh, 2)
+        })
+
+        # 백테스트 차트 시각화
+        plt.figure(figsize=(10, 4))
+        plt.plot(dates, bh_port, label=f'Buy & Hold ({bh_cum:+.1f}%)', color='black', alpha=0.6)
+        plt.plot(dates, xgb_port, label=f'XGB 5-Fold ({xgb_cum:+.1f}%)', color='darkorange', lw=2.0)
+        plt.plot(dates, lstm_port, label=f'LSTM 5-Fold ({lstm_cum:+.1f}%)', color='crimson', lw=2.0)
+        plt.title(f"[{stock_name}] 2026 OOS 5-Fold 앙상블 백테스트", fontsize=12, fontweight='bold')
+        plt.ylabel("자산 가치 (Base=100)")
+        plt.legend(loc='upper left', fontsize=9)
+        plt.grid(True, linestyle=':', alpha=0.6)
+        plt.tight_layout()
+        plt.show()
+
+    except Exception as e:
+        print(f"[{stock_name}] 에러 발생으로 통과: {e}")
+        continue
+
+# ============================================================
+# 최종 종합 성과 테이블 출력 및 저장
+# ============================================================
+print("\n" + "="*90)
+print("[최종] 52개 종목 TimeSeriesSplit 5-Fold 앙상블 2026 OOS 종합 성과 요약표")
+print("="*90)
+
+summary_df = pd.DataFrame(all_results)
+if not summary_df.empty:
+    summary_df = summary_df.sort_values(by='XGB 수익률(%)', ascending=False).reset_index(drop=True)
+    pd.set_option('display.max_rows', 100)
+    pd.set_option('display.max_columns', 15)
+    pd.set_option('display.width', 1000)
+    display(summary_df)
+   
+    summary_df.to_csv("oos_2026_timeseries_5fold_summary.csv", index=False, encoding='utf-8-sig')
+    print("\n💾 전체 결과가 'oos_2026_timeseries_5fold_summary.csv' 파일로 자동 저장되었습니다.")
+else:
+    print("수집된 백테스트 결과가 없습니다.")
+
+# ============================================================
+# [관찰용] 52개 종목 전체 - 모델별/그룹별 지표 중요도 순위
+# ============================================================
+print("\n" + "="*80)
+print("52개 종목 통합 모델별 피처 중요도 순위 (추세 vs 모멘텀)")
+print("="*80)
+
+if len(xgb_feature_importances) > 0 and len(lstm_feature_importances) > 0:
+    # 1) 52개 종목 × 5-Fold 평균 중요도
+    avg_xgb_imp = np.mean(xgb_feature_importances, axis=0)
+    avg_lstm_imp = np.mean(lstm_feature_importances, axis=0)
+
+    # 2) 데이터프레임 생성
+    imp_df = pd.DataFrame({
+        '지표': feature_cols,
+        'XGB중요도': avg_xgb_imp,
+        'LSTM중요도': avg_lstm_imp
+    })
+    imp_df['유형'] = np.where(imp_df['지표'].isin(TREND_FEATURES), '추세(Trend)', '모멘텀(Momentum)')
+
+    # 3) 그룹 내 순위
+    imp_df['XGB_순위'] = imp_df.groupby('유형')['XGB중요도'].rank(ascending=False, method='min').astype(int)
+    imp_df['LSTM_순위'] = imp_df.groupby('유형')['LSTM중요도'].rank(ascending=False, method='min').astype(int)
+
+    # 4) 2×2 시각화
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    fig.suptitle("52개 종목 통합 - 모델별/그룹별 지표 중요도 순위", fontsize=16, fontweight='bold', y=0.98)
+
+    plot_configs = [
+        (axes[0, 0], '추세(Trend)',       'XGB중요도',  '#2e86de', "① 추세 - XGBoost 중요도"),
+        (axes[0, 1], '추세(Trend)',       'LSTM중요도', '#2e86de', "② 추세 - LSTM 중요도(순열)"),
+        (axes[1, 0], '모멘텀(Momentum)', 'XGB중요도',  '#e67e22', "③ 모멘텀 - XGBoost 중요도"),
+        (axes[1, 1], '모멘텀(Momentum)', 'LSTM중요도', '#e67e22', "④ 모멘텀 - LSTM 중요도(순열)"),
+    ]
+
+    for ax, group_name, metric_col, color, title in plot_configs:
+        group_df = imp_df[imp_df['유형'] == group_name].sort_values(metric_col, ascending=True)
+        bars = ax.barh(group_df['지표'], group_df[metric_col], color=color, edgecolor='black', alpha=0.8)
+        ax.set_title(title, fontsize=13, fontweight='bold')
+        ax.set_xlabel(metric_col)
+        max_val = group_df[metric_col].max() if group_df[metric_col].max() > 0 else 1
+        for bar in bars:
+            width = bar.get_width()
+            ax.text(width + max_val * 0.02, bar.get_y() + bar.get_height()/2,
+                    f'{width:.4f}', va='center', fontsize=9)
+        ax.grid(axis='x', linestyle=':', alpha=0.5)
+
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.92)
+    plt.show()
+
+    # ============================================================
+    # 최종 데이터프레임 출력 (추세 / 모멘텀 각각 분리, 1번부터 시작)
+    # ============================================================
+   
+    # 판다스 출력 옵션 설정
+    pd.set_option('display.max_rows', 100)
+    pd.set_option('display.max_columns', 10)
+    pd.set_option('display.width', 1000)
+   
+    # 1. 추세(Trend) 데이터프레임
+    print("\n" + "="*80)
+    print("[추세(Trend) 10개] 52개 종목 통합 지표 중요도 및 순위")
+    print("="*80)
+   
+    df_trend = imp_df[imp_df['유형'] == '추세(Trend)'][['지표', 'XGB중요도', 'XGB_순위', 'LSTM중요도', 'LSTM_순위']].copy()
+    df_trend = df_trend.sort_values('XGB_순위').reset_index(drop=True)
+    df_trend.index = df_trend.index + 1  # 인덱스 1부터 시작
+    display(df_trend.round(4))
+   
+    # 2. 모멘텀(Momentum) 데이터프레임
+    print("\n" + "="*80)
+    print("[모멘텀(Momentum) 10개] 52개 종목 통합 지표 중요도 및 순위")
+    print("="*80)
+   
+    df_mom = imp_df[imp_df['유형'] == '모멘텀(Momentum)'][['지표', 'XGB중요도', 'XGB_순위', 'LSTM중요도', 'LSTM_순위']].copy()
+    df_mom = df_mom.sort_values('XGB_순위').reset_index(drop=True)
+    df_mom.index = df_mom.index + 1  # 인덱스 1부터 시작
+    display(df_mom.round(4))
+
+    # CSV 파일 저장 (각각 따로 저장)
+    df_trend.to_csv("feature_importance_trend.csv", encoding='utf-8-sig')
+    df_mom.to_csv("feature_importance_momentum.csv", encoding='utf-8-sig')
+    print("\n 추세/모멘텀 중요도 랭킹이 각각 'feature_importance_trend.csv', 'feature_importance_momentum.csv' 파일로 저장되었습니다.")
+    # ----------- 여기까지 ------------
+
+else:
+    print("수집된 피처 중요도 데이터가 없습니다.")
